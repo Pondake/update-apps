@@ -1,0 +1,37 @@
+# Update-Apps
+
+Single-file Windows updater for winget + Chocolatey. See README.md for
+behaviour.
+
+## Layout
+
+- `Update-Apps.bat` is a batch/PowerShell polyglot. Lines starting with `;`
+  are the batch launcher (self-elevate, extract, run). Every other line is
+  PowerShell. Never start a PowerShell line with `;`: `findstr /v "^;"` drops it.
+- Keep CRLF line endings for the `.bat` (enforced in `.gitattributes`).
+
+## Rules
+
+- Target Windows PowerShell 5.1: no `??`, `?.`, ternary, `&&`/`||` or other
+  PowerShell 7-only syntax.
+- winget output is parsed by column position from the header line. Keep that
+  parsing in `Get-WingetUpgrades`; do not switch to `--output json` without
+  checking the installed winget supports it.
+- Destructive steps (uninstall, removing records) always need an explicit
+  `y` confirmation in the prompt.
+- This repo may become public. No personal data: no user names, machine
+  names, local paths, emails or tokens in code, docs, logs or commits.
+
+## Checking changes
+
+There are no tests. Parse-check the PowerShell part:
+
+```powershell
+$src = (Get-Content Update-Apps.bat | ? { $_ -notmatch '^;' }) -join "`n"
+$e = $null
+[void][System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$e)
+$e
+```
+
+For logic changes, dot-source the functions (everything above `#  Main`) and
+feed them fake items, so nothing is installed.
