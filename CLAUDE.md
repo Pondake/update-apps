@@ -15,8 +15,11 @@ behaviour.
 - Target Windows PowerShell 5.1: no `??`, `?.`, ternary, `&&`/`||` or other
   PowerShell 7-only syntax.
 - winget output is parsed by column position from the header line. Keep that
-  parsing in `Get-WingetUpgrades`; do not switch to `--output json` without
+  parsing in `Read-WingetTable`; do not switch to `--output json` without
   checking the installed winget supports it.
+- Run package managers through `Invoke-Logged`, never `Tee-Object` to the
+  log: in PowerShell 5.1 that writes UTF-16 into a UTF-8 file.
+- Version parts are `[decimal]`, not `[int]`: some versions pass 2^31.
 - Destructive steps (uninstall, removing records) always need an explicit
   `y` confirmation in the prompt.
 - This repo may become public. No personal data: no user names, machine

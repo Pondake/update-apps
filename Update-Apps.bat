@@ -45,8 +45,12 @@ function Get-VerParts($v) {
     if (-not $v) { return $null }
     $m = [regex]::Match([string]$v, '\d+(\.\d+)*')
     if (-not $m.Success) { return $null }
+    # [decimal], not [int]: build numbers or date stamps can pass 2^31.
     $out = @()
-    foreach ($p in $m.Value.Split('.')) { $out += [int]$p }
+    foreach ($p in $m.Value.Split('.')) {
+        if ($p.Length -gt 28) { return $null }
+        $out += [decimal]$p
+    }
     return $out
 }
 
@@ -88,16 +92,12 @@ function Test-Excluded($name, $id) {
 # ------------------------------------------------------------
 #  Scan: winget
 # ------------------------------------------------------------
-function Get-WingetUpgrades {
-    $list = @()
-    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { return $list }
+$Ellipsis = [string][char]0x2026
 
-    $raw = ''
-    try { $raw = (& winget upgrade --include-unknown --accept-source-agreements 2>&1 | Out-String) }
-    catch { return $list }
-    Write-Log "--- winget upgrade raw ---"
-    Write-Log $raw
-
+# Parses a winget table (upgrade or list) by the column positions of
+# its header line. Returns rows with Name, Id, Version, Available.
+function Read-WingetTable($raw) {
+    $rows = @()
     $lines = @()
     foreach ($l in ($raw -split "`r?`n")) {
         $c = ([string]$l) -replace "[`b`r]", ''
@@ -107,9 +107,9 @@ function Get-WingetUpgrades {
 
     $hi = -1
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -match '^Name\s+Id\s+Version\s+Available') { $hi = $i; break }
+        if ($lines[$i] -match '^Name\s+Id\s+Version') { $hi = $i; break }
     }
-    if ($hi -lt 0) { return $list }
+    if ($hi -lt 0) { return $rows }
 
     $h    = $lines[$hi]
     $iId  = $h.IndexOf('Id')
@@ -117,20 +117,69 @@ function Get-WingetUpgrades {
     $iAv  = $h.IndexOf('Available')
     $iSrc = $h.IndexOf('Source')
     if ($iSrc -lt 0) { $iSrc = $h.Length }
-    if ($iId -lt 0 -or $iVer -lt 0 -or $iAv -lt 0) { return $list }
+    $iVerEnd = $iSrc; if ($iAv -ge 0) { $iVerEnd = $iAv }
 
     for ($i = $hi + 1; $i -lt $lines.Count; $i++) {
         $l = $lines[$i]
         if ($l -match '^-{3,}') { continue }
         if ([string]::IsNullOrWhiteSpace($l)) { break }
-        if ($l.Length -le $iAv) { continue }
+        if ($l.Length -le $iVer) { continue }
 
-        $name = $l.Substring(0, $iId).Trim()
-        $id   = $l.Substring($iId, [Math]::Min($iVer - $iId, $l.Length - $iId)).Trim()
-        $cur  = $l.Substring($iVer, [Math]::Min($iAv - $iVer, $l.Length - $iVer)).Trim()
-        $new  = $l.Substring($iAv,  [Math]::Min($iSrc - $iAv, $l.Length - $iAv)).Trim()
+        $new = ''
+        if ($iAv -ge 0 -and $l.Length -gt $iAv) {
+            $new = $l.Substring($iAv, [Math]::Min($iSrc - $iAv, $l.Length - $iAv)).Trim()
+        }
+        $rows += [pscustomobject]@{
+            Name      = $l.Substring(0, $iId).Trim()
+            Id        = $l.Substring($iId, [Math]::Min($iVer - $iId, $l.Length - $iId)).Trim()
+            Version   = $l.Substring($iVer, [Math]::Min($iVerEnd - $iVer, $l.Length - $iVer)).Trim()
+            Available = $new
+        }
+    }
+    return $rows
+}
 
+# winget cuts long values to fit the console and ends them with an
+# ellipsis. Look the full Id up with "winget list"; $null if not found.
+function Resolve-WingetId($id) {
+    $prefix = $id.Substring(0, $id.IndexOf($Ellipsis)).TrimEnd('.')
+    if ($prefix.Length -lt 3) { return $null }
+    $raw = ''
+    try { $raw = (& winget list --id $prefix --accept-source-agreements --disable-interactivity 2>&1 | Out-String) } catch { return $null }
+    $hits = @(Read-WingetTable $raw | Where-Object {
+        $_.Id.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and -not $_.Id.Contains($Ellipsis)
+    })
+    if ($hits.Count -eq 1) { return $hits[0].Id }
+    return $null
+}
+
+function Get-WingetUpgrades {
+    $list = @()
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { return $list }
+
+    # A wide console buffer makes winget cut fewer columns.
+    $ui = $Host.UI.RawUI
+    $oldSize = $null
+    try {
+        $oldSize = $ui.BufferSize
+        if ($oldSize.Width -lt 400) { $ui.BufferSize = New-Object Management.Automation.Host.Size(400, $oldSize.Height) }
+    } catch { $oldSize = $null }
+
+    $raw = ''
+    try { $raw = (& winget upgrade --include-unknown --accept-source-agreements 2>&1 | Out-String) }
+    catch {}
+    Write-Log "--- winget upgrade raw ---"
+    Write-Log $raw
+
+    foreach ($r in (Read-WingetTable $raw)) {
+        $name = $r.Name; $id = $r.Id; $cur = $r.Version; $new = $r.Available
         if (-not $id -or -not $new) { continue }
+
+        $note = ''
+        if ($id.Contains($Ellipsis)) {
+            $full = Resolve-WingetId $id
+            if ($full) { $id = $full } else { $note = 'Id cut off by winget' }
+        }
         if (Test-Excluded $name $id) { continue }
 
         $list += [pscustomobject]@{
@@ -140,9 +189,12 @@ function Get-WingetUpgrades {
             Current   = $cur
             Available = $new
             Kind      = (Get-Kind $cur $new)
-            Selected  = $true
+            Selected  = (-not $note)
+            Note      = $note
         }
     }
+
+    if ($oldSize) { try { $ui.BufferSize = $oldSize } catch {} }
     return $list
 }
 
@@ -177,6 +229,7 @@ function Get-ChocoUpgrades {
             Available = $new
             Kind      = (Get-Kind $cur $new)
             Selected  = $true
+            Note      = ''
         }
     }
     return $list
@@ -320,10 +373,9 @@ function Invoke-DedupRound($groups) {
 
     foreach ($t in $todo) {
         Write-Log ("=== choco record removal {0} ===" -f $t.Id)
-        $global:LASTEXITCODE = 0
-        & choco uninstall $t.Id -y --skip-powershell --skip-autouninstaller 2>&1 | Tee-Object -FilePath $LogFile -Append | Out-Host
-        if ($LASTEXITCODE -eq 0) { Write-Host ("  OK      {0}" -f $t.Id) -ForegroundColor Green }
-        else { Write-Host ("  FAILED  {0}   (exit code {1})" -f $t.Id, $LASTEXITCODE) -ForegroundColor Red }
+        $r = Invoke-Logged 'choco' @('uninstall', $t.Id, '-y', '--skip-powershell', '--skip-autouninstaller')
+        if ($r.Code -eq 0) { Write-Host ("  OK      {0}" -f $t.Id) -ForegroundColor Green }
+        else { Write-Host ("  FAILED  {0}   (exit code {1})" -f $t.Id, $r.Code) -ForegroundColor Red }
     }
 }
 
@@ -368,7 +420,11 @@ function Show-Table($items) {
         Write-Host ("{0,-15} " -f $cur) -NoNewline -ForegroundColor DarkGray
         Write-Host ("{0,-15} " -f $new) -NoNewline -ForegroundColor Gray
         Write-Host ("{0,-8}" -f $it.Kind) -NoNewline -ForegroundColor (Get-KindColor $it.Kind)
-        Write-Host $it.Mgr -ForegroundColor DarkGray
+        if ($it.Note) {
+            Write-Host ("{0}  ({1}, skipped)" -f $it.Mgr, $it.Note) -ForegroundColor Yellow
+        } else {
+            Write-Host $it.Mgr -ForegroundColor DarkGray
+        }
     }
 
     Write-Rule '-'
@@ -397,9 +453,138 @@ function Switch-Selection($items, $token) {
 # ------------------------------------------------------------
 #  Install
 # ------------------------------------------------------------
+# Runs a package manager, shows its output and writes it to the log.
+# One writer (Write-Log, UTF-8) keeps the log readable; Tee-Object in
+# Windows PowerShell 5.1 would append UTF-16 to the same file.
+function Invoke-Logged($exe, [string[]]$argList) {
+    $lines = New-Object System.Collections.Generic.List[string]
+    $global:LASTEXITCODE = 0
+    & $exe @argList 2>&1 | ForEach-Object {
+        $s = ([string]$_) -replace "[`b`r]", ''
+        if ($s.Trim().Length -le 2 -and $s -match '^[\s\-\\/|]*$') { return }
+        if ($s -match '[█▒]') { return }
+        Write-Host $s
+        Write-Log $s
+        $lines.Add($s)
+    }
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($lines -join "`n") }
+}
+
+# ok | current | reboot | failed
+function Get-Outcome($mgr, $code, $text) {
+    if ($code -in 3010, 1641) { return 'reboot' }
+    if ($mgr -eq 'winget') {
+        # 0x8A15002B: no applicable update; 0x8A150109/0x8A15010A: reboot
+        if ($code -eq -1978335189 -or $text -match 'No (available|applicable) upgrade found|No newer package versions') { return 'current' }
+        if ($code -in -1978334967, -1978334966) { return 'reboot' }
+    } else {
+        if ($text -match 'upgraded 0/\d+ packages' -and $text -match 'is the latest version available') { return 'current' }
+    }
+    if ($null -eq $code -or $code -eq 0) {
+        if ($text -match 'restart (your|the) (PC|computer)|reboot is required') { return 'reboot' }
+        return 'ok'
+    }
+    return 'failed'
+}
+
+# ------------------------------------------------------------
+#  Running programs
+#  Installers often fail when the program is still open (Git with an
+#  open Git Bash, for example). Find the install folder in the
+#  Uninstall registry and look for processes running from it.
+# ------------------------------------------------------------
+$script:ArpCache = $null
+
+function Get-InstallDir($it) {
+    if ($null -eq $script:ArpCache) {
+        $script:ArpCache = @(Get-ItemProperty @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        ) -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName })
+    }
+    $name = $it.Name
+    if ($it.Mgr -eq 'choco') { $name = Get-ChocoBase $it.Id }
+    if (-not $name) { return $null }
+
+    $e = $script:ArpCache | Where-Object { $_.DisplayName -eq $name } | Select-Object -First 1
+    if (-not $e -and $name.Contains($Ellipsis)) {
+        $pre = $name.Substring(0, $name.IndexOf($Ellipsis))
+        $e = $script:ArpCache | Where-Object { $_.DisplayName -like "$pre*" } | Select-Object -First 1
+    }
+    if (-not $e) { return $null }
+
+    $dir = [string]$e.InstallLocation
+    if (-not $dir -and $e.DisplayIcon) {
+        $icon = ([string]$e.DisplayIcon -replace ',\s*-?\d+$', '').Trim('"', ' ')
+        if ($icon) { $dir = Split-Path $icon -Parent }
+    }
+    if (-not $dir) { return $null }
+    $dir = $dir.Trim('"', ' ').TrimEnd('\')
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
+
+    # Never treat a shared root as one program's folder.
+    $roots = @($env:SystemDrive, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData,
+               $env:windir, "$env:windir\System32", $env:LOCALAPPDATA, "$env:LOCALAPPDATA\Programs",
+               $env:APPDATA, $env:USERPROFILE) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+    if ($roots -contains $dir) { return $null }
+    return $dir
+}
+
+function Get-BusyApps($todo) {
+    $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID -and $_.Path })
+    $busy = @()
+    foreach ($it in $todo) {
+        $dir = Get-InstallDir $it
+        if (-not $dir) { continue }
+        $hit = @($procs | Where-Object { $_.Path.StartsWith($dir + '\', [StringComparison]::OrdinalIgnoreCase) })
+        if ($hit.Count -gt 0) { $busy += [pscustomobject]@{ Item = $it; Procs = $hit } }
+    }
+    return $busy
+}
+
+function Stop-BusyApps($busy) {
+    $all = @($busy | ForEach-Object { $_.Procs })
+    foreach ($p in $all) { try { [void]$p.CloseMainWindow() } catch {} }
+    Start-Sleep -Seconds 3
+    foreach ($p in $all) {
+        try { $p.Refresh(); if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction Stop } } catch {}
+    }
+}
+
+# Returns the items to install after the running-programs check.
+function Confirm-NotBusy($todo) {
+    $busy = @(Get-BusyApps $todo)
+    if ($busy.Count -eq 0) { return $todo }
+
+    Write-Head 'Some of these programs are running'
+    foreach ($b in $busy) {
+        $names = @($b.Procs | ForEach-Object { $_.ProcessName + '.exe' } | Sort-Object -Unique)
+        Write-Host ("  {0,-32} {1}" -f $b.Item.Name, ($names -join ', ')) -ForegroundColor Yellow
+    }
+    Write-Host ''
+    Write-Host '  Their installers may fail while they are open.' -ForegroundColor DarkGray
+    Write-Host '  [ENTER] try anyway   [S] skip these   [C] close them first (unsaved work is lost)' -ForegroundColor DarkGray
+    $in = ([string](Read-Host '  Your choice')).Trim()
+
+    if ($in -match '^[Ss]$') {
+        $skip = @($busy | ForEach-Object { $_.Item })
+        return @($todo | Where-Object { $skip -notcontains $_ })
+    }
+    if ($in -match '^[Cc]$') {
+        Stop-BusyApps $busy
+        $left = @(Get-BusyApps @($busy | ForEach-Object { $_.Item }))
+        foreach ($b in $left) { Write-Host ("  Still running: {0}" -f $b.Item.Name) -ForegroundColor Yellow }
+    }
+    return $todo
+}
+
 function Install-Selected($items) {
-    $todo = @($items | Where-Object { $_.Selected })
-    $ok = @(); $fail = @()
+    $todo = @($items | Where-Object { $_.Selected -and -not $_.Note })
+    $cut  = @($items | Where-Object { $_.Selected -and $_.Note })
+    $todo = @(Confirm-NotBusy $todo)
+
+    $res = @()
     $n = 0
     foreach ($it in $todo) {
         $n++
@@ -409,29 +594,54 @@ function Install-Selected($items) {
         Write-Rule '-'
         Write-Log ("=== upgrading {0} {1} : {2} -> {3} ===" -f $it.Mgr, $it.Id, $it.Current, $it.Available)
 
-        $global:LASTEXITCODE = 0
         if ($it.Mgr -eq 'winget') {
-            & winget upgrade --id $it.Id --exact --silent --include-unknown --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 | Tee-Object -FilePath $LogFile -Append | Out-Host
+            $r = Invoke-Logged 'winget' @('upgrade', '--id', $it.Id, '--exact', '--silent', '--include-unknown',
+                '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
         } else {
-            & choco upgrade $it.Id -y --no-progress 2>&1 | Tee-Object -FilePath $LogFile -Append | Out-Host
+            $r = Invoke-Logged 'choco' @('upgrade', $it.Id, '-y', '--no-progress')
         }
-        $code = $LASTEXITCODE
 
-        if ($null -eq $code -or $code -eq 0) {
-            $ok += $it
-            Write-Host ("  OK      {0}" -f $it.Name) -ForegroundColor Green
-        } else {
-            $fail += $it
-            Write-Host ("  FAILED  {0}   (exit code {1})" -f $it.Name, $code) -ForegroundColor Red
+        $outcome = Get-Outcome $it.Mgr $r.Code $r.Text
+        $instLog = ''
+        $m = [regex]::Match($r.Text, 'Installer log is available at:\s*(.+)')
+        if ($m.Success) { $instLog = $m.Groups[1].Value.Trim() }
+        elseif ($outcome -eq 'failed' -and $it.Mgr -eq 'choco') { $instLog = "$env:ProgramData\chocolatey\logs\chocolatey.log" }
+
+        Write-Log ("=== result {0}: {1} (exit code {2}) ===" -f $it.Id, $outcome, $r.Code)
+        $res += [pscustomobject]@{ Item = $it; Outcome = $outcome; Code = $r.Code; InstLog = $instLog }
+
+        switch ($outcome) {
+            'ok'      { Write-Host ("  OK          {0}" -f $it.Name) -ForegroundColor Green }
+            'current' { Write-Host ("  UP TO DATE  {0}   (already updated)" -f $it.Name) -ForegroundColor Green }
+            'reboot'  { Write-Host ("  RESTART     {0}   (restart Windows to finish)" -f $it.Name) -ForegroundColor Yellow }
+            'failed'  { Write-Host ("  FAILED      {0}   (exit code {1})" -f $it.Name, $r.Code) -ForegroundColor Red }
         }
     }
 
+    $ok     = @($res | Where-Object { $_.Outcome -eq 'ok' })
+    $cur    = @($res | Where-Object { $_.Outcome -eq 'current' })
+    $reboot = @($res | Where-Object { $_.Outcome -eq 'reboot' })
+    $fail   = @($res | Where-Object { $_.Outcome -eq 'failed' })
+
     Write-Head 'Finished'
-    Write-Host ("  Updated: {0}     Failed: {1}" -f $ok.Count, $fail.Count)
+    Write-Host ("  Updated: {0}     Already up to date: {1}     Needs restart: {2}     Failed: {3}" -f $ok.Count, $cur.Count, $reboot.Count, $fail.Count)
+    if ($reboot.Count -gt 0) {
+        Write-Host ''
+        Write-Host '  Restart Windows to finish:' -ForegroundColor Yellow
+        foreach ($f in $reboot) { Write-Host ("   - {0}" -f $f.Item.Name) -ForegroundColor Yellow }
+    }
     if ($fail.Count -gt 0) {
         Write-Host ''
         Write-Host '  These need a manual look:' -ForegroundColor Yellow
-        foreach ($f in $fail) { Write-Host ("   - {0}  ({1})" -f $f.Name, $f.Id) -ForegroundColor Yellow }
+        foreach ($f in $fail) {
+            Write-Host ("   - {0}  ({1}, exit code {2})" -f $f.Item.Name, $f.Item.Id, $f.Code) -ForegroundColor Yellow
+            if ($f.InstLog) { Write-Host ("       log: {0}" -f $f.InstLog) -ForegroundColor DarkGray }
+        }
+    }
+    if ($cut.Count -gt 0) {
+        Write-Host ''
+        Write-Host '  Skipped, winget cut off the Id (run "winget upgrade" by hand):' -ForegroundColor Yellow
+        foreach ($c in $cut) { Write-Host ("   - {0}  ({1})" -f $c.Name, $c.Id) -ForegroundColor Yellow }
     }
     Write-Host ''
     Write-Host ("  Full log: {0}" -f $LogFile) -ForegroundColor DarkGray

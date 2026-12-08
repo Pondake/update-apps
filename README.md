@@ -8,7 +8,11 @@ single interactive list.
 - Shows every update with its type (MAJOR / minor / patch), sorted by risk.
 - Lets you pick what to install: toggle by number or range, or use a preset
   (all, minor+patch only, patch only, none).
-- Logs everything to `%TEMP%\Update-Apps_<timestamp>.log`.
+- Warns before installing when a selected program is still running, and
+  offers to skip it or close it first.
+- Reports each result as updated, already up to date, needs a Windows
+  restart, or failed (with the path to the installer log).
+- Logs everything to `%TEMP%\Update-Apps_<timestamp>.log` (UTF-8).
 
 ## Duplicates
 
@@ -32,6 +36,22 @@ files stay; from then on only winget updates the program. Nothing is removed
 without a `y` confirmation.
 
 Press `D` in the main list to view the duplicates before installing.
+
+## Running programs
+
+Installers often fail while their program is open (Git with an open Git Bash,
+for example). Before installing, the script looks up each program's install
+folder in the Windows Uninstall registry and checks for processes running from
+it. If it finds any, you choose: try anyway, skip those programs, or close
+them first. Closing asks each window to close, waits 3 seconds, then ends
+what is left, so unsaved work in those programs is lost.
+
+## Cut-off Ids
+
+winget shortens long values to fit the console and ends them with `…`. The
+script widens the console buffer during the scan and looks up any Id that is
+still cut off with `winget list`. If that gives no single match, the entry is
+marked and skipped, and the summary tells you to update it by hand.
 
 ## Usage
 
