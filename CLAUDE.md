@@ -24,7 +24,7 @@ behaviour.
 - Version parts are `[decimal]`, not `[int]`: some versions pass 2^31.
 - Destructive steps (uninstall, removing records) always need an explicit
   `y` confirmation in the prompt.
-- This repo may become public. No personal data: no user names, machine
+- This repo is public. No personal data: no user names, machine
   names, local paths, emails or tokens in code, docs, logs or commits.
 
 ## Checking changes
