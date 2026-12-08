@@ -26,6 +26,17 @@ try { $Host.UI.RawUI.WindowTitle = 'Update-Apps' } catch {}
 
 $LogFile = Join-Path $env:TEMP ("Update-Apps_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
 
+# Logs to keep in %TEMP%, this run included. Older ones are deleted at start.
+$KeepLogs = 10
+
+function Remove-OldLogs {
+    $old = @(Get-ChildItem -Path $env:TEMP -Filter 'Update-Apps_*.log' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^Update-Apps_\d{8}_\d{6}\.log$' -and $_.FullName -ne $LogFile } |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -Skip ([Math]::Max($KeepLogs - 1, 0)))
+    foreach ($f in $old) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+}
+
 # Packages you never want touched. Substring match on name or id.
 # Example: $Exclude = @('Firefox','Oracle.JavaRuntimeEnvironment')
 $Exclude = @()
@@ -532,19 +543,27 @@ function Get-InstallDir($it) {
 }
 
 function Get-BusyApps($todo) {
-    $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID -and $_.Path })
+    # Process.Path is looked up again on every read and turns $null when
+    # the process exits meanwhile, so read it once into a plain string.
+    $procs = @()
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+        if ($p.Id -eq $PID) { continue }
+        $path = $null
+        try { $path = [string]$p.Path } catch {}
+        if ($path) { $procs += [pscustomobject]@{ Proc = $p; Id = $p.Id; ProcessName = $p.ProcessName; FilePath = $path } }
+    }
     $busy = @()
     foreach ($it in $todo) {
         $dir = Get-InstallDir $it
         if (-not $dir) { continue }
-        $hit = @($procs | Where-Object { $_.Path.StartsWith($dir + '\', [StringComparison]::OrdinalIgnoreCase) })
+        $hit = @($procs | Where-Object { $_.FilePath.StartsWith($dir + '\', [StringComparison]::OrdinalIgnoreCase) })
         if ($hit.Count -gt 0) { $busy += [pscustomobject]@{ Item = $it; Procs = $hit } }
     }
     return $busy
 }
 
 function Stop-BusyApps($busy) {
-    $all = @($busy | ForEach-Object { $_.Procs })
+    $all = @($busy | ForEach-Object { $_.Procs } | ForEach-Object { $_.Proc })
     foreach ($p in $all) { try { [void]$p.CloseMainWindow() } catch {} }
     Start-Sleep -Seconds 3
     foreach ($p in $all) {
@@ -650,6 +669,7 @@ function Install-Selected($items) {
 # ------------------------------------------------------------
 #  Main
 # ------------------------------------------------------------
+Remove-OldLogs
 Clear-Host
 Write-Head 'Update-Apps   (running as administrator)'
 

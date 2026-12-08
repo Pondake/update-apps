@@ -12,7 +12,8 @@ single interactive list.
   offers to skip it or close it first.
 - Reports each result as updated, already up to date, needs a Windows
   restart, or failed (with the path to the installer log).
-- Logs everything to `%TEMP%\Update-Apps_<timestamp>.log` (UTF-8).
+- Logs everything to `%TEMP%\Update-Apps_<timestamp>.log` (UTF-8). Keeps
+  the last 10 logs and deletes older ones at start (`$KeepLogs`).
 
 ## Duplicates
 
