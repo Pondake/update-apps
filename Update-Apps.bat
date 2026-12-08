@@ -41,6 +41,26 @@ function Remove-OldLogs {
 # Example: $Exclude = @('Firefox','Oracle.JavaRuntimeEnvironment')
 $Exclude = @()
 
+# QuickEdit mode pauses the whole script as soon as you click or select
+# text in the window ("Select" in the title) until a key is pressed.
+# Turn it off for this console window only; the default stays as is.
+function Disable-QuickEdit {
+    try {
+        Add-Type -Namespace UpdateApps -Name ConsoleMode -ErrorAction Stop -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr hConsole, out uint mode);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr hConsole, uint mode);
+'@
+        $h = [UpdateApps.ConsoleMode]::GetStdHandle(-10)   # STD_INPUT_HANDLE
+        [uint32]$mode = 0
+        if (-not [UpdateApps.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) { return }
+        $new = $mode
+        if ($new -band 0x40) { $new = $new - 0x40 }         # ENABLE_QUICK_EDIT_MODE off
+        $new = $new -bor 0x80                                # ENABLE_EXTENDED_FLAGS on
+        [void][UpdateApps.ConsoleMode]::SetConsoleMode($h, [uint32]$new)
+    } catch {}
+}
+
 function Write-Log($msg) { try { Add-Content -Path $LogFile -Value $msg -Encoding UTF8 } catch {} }
 
 function Write-Rule($ch = '=') { Write-Host ($ch * 78) -ForegroundColor DarkGray }
@@ -669,6 +689,7 @@ function Install-Selected($items) {
 # ------------------------------------------------------------
 #  Main
 # ------------------------------------------------------------
+Disable-QuickEdit
 Remove-OldLogs
 Clear-Host
 Write-Head 'Update-Apps   (running as administrator)'
