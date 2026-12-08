@@ -54,6 +54,18 @@ script widens the console buffer during the scan and looks up any Id that is
 still cut off with `winget list`. If that gives no single match, the entry is
 marked and skipped, and the summary tells you to update it by hand.
 
+## Download
+
+Get the latest `Update-Apps.bat` from the
+[latest release](../../releases/latest), or directly:
+<https://github.com/Pondake/update-apps/releases/latest/download/Update-Apps.bat>
+
+Every change to the script on `main` publishes a new release automatically.
+
+Windows may warn about a file downloaded from the internet. Right-click the
+file, choose Properties and tick **Unblock**, or run
+`Unblock-File .\Update-Apps.bat` in PowerShell.
+
 ## Usage
 
 Double-click `Update-Apps.bat`, or put a shortcut to it on your desktop.

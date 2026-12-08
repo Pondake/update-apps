@@ -1,0 +1,65 @@
+name: Release
+
+# Every push to main that changes the script publishes a new release
+# with Update-Apps.bat attached. Version: vYYYY.MM.DD.<run number>.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Update-Apps.bat
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check line endings
+        run: |
+          # The .bat must keep CRLF (see .gitattributes), or cmd.exe misreads it.
+          bad="$(grep -c -v $'\r$' Update-Apps.bat || true)"
+          if [ "$bad" != "0" ]; then
+            echo "Update-Apps.bat has $bad line(s) without CRLF" >&2
+            exit 1
+          fi
+
+      - name: Build notes
+        id: notes
+        run: |
+          tag="v$(date -u +%Y.%m.%d).${GITHUB_RUN_NUMBER}"
+          prev="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          range="${prev:+$prev..}HEAD"
+          sha="$(sha256sum Update-Apps.bat | cut -d' ' -f1)"
+          {
+            echo "## Download"
+            echo
+            echo "Download **Update-Apps.bat** below and double-click it."
+            echo
+            echo "## Changes"
+            echo
+            git log "$range" --no-merges --format='- %s'
+            echo
+            echo "SHA-256 \`Update-Apps.bat\`: \`$sha\`"
+          } > notes.md
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.notes.outputs.tag }}" Update-Apps.bat \
+            --target "$GITHUB_SHA" \
+            --title "${{ steps.notes.outputs.tag }}" \
+            --notes-file notes.md \
+            --latest
