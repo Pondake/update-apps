@@ -462,7 +462,7 @@ function Invoke-Logged($exe, [string[]]$argList) {
     & $exe @argList 2>&1 | ForEach-Object {
         $s = ([string]$_) -replace "[`b`r]", ''
         if ($s.Trim().Length -le 2 -and $s -match '^[\s\-\\/|]*$') { return }
-        if ($s -match '[█▒]') { return }
+        if ($s -match '[\u2588\u2592]') { return }
         Write-Host $s
         Write-Log $s
         $lines.Add($s)
