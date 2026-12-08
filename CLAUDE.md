@@ -8,6 +8,8 @@ behaviour.
 - `Update-Apps.bat` is a batch/PowerShell polyglot. Lines starting with `;`
   are the batch launcher (self-elevate, extract, run). Every other line is
   PowerShell. Never start a PowerShell line with `;`: `findstr /v "^;"` drops it.
+- Keep the `.bat` ASCII-only. PowerShell 5.1 reads the extracted temp script
+  as ANSI, so write other characters as `[char]0x2026` or regex `…`.
 - Keep CRLF line endings for the `.bat` (enforced in `.gitattributes`).
 
 ## Rules
