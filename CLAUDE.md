@@ -27,6 +27,11 @@ behaviour.
 - Run package managers through `Invoke-Logged`, never `Tee-Object` to the
   log: in PowerShell 5.1 that writes UTF-16 into a UTF-8 file.
 - Version parts are `[decimal]`, not `[int]`: some versions pass 2^31.
+- Removing a Chocolatey record: one package per `choco uninstall`, always
+  with `--skip-powershell --skip-autouninstaller --skip-hooks`, and never
+  `-x` / `--force-dependencies`. A dependency removed through `-x` may still
+  run its own uninstall script and remove the program (lost a Discord
+  install that way).
 - Destructive steps (uninstall, removing records) always need an explicit
   `y` confirmation in the prompt.
 - This repo is public. No personal data: no user names, machine

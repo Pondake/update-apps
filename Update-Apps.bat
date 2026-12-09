@@ -639,22 +639,36 @@ function Invoke-DedupRound($groups) {
     $ok = ([string](Read-Host '  Continue? [y/N]')).Trim()
     if ($ok -notmatch '^[Yy]') { Write-Host '  Skipped.' -ForegroundColor DarkGray; return }
 
-    $deps = Get-ChocoDepMap
-    foreach ($s in $sets) {
-        $ids = @($s | ForEach-Object { $_.Id })
-        $low = @($ids | ForEach-Object { $_.ToLower() })
-        # One command per program. When every dependency of these packages
-        # is in the set, -x answers choco's "uninstall git.install as
-        # well?" question instead of waiting 20 seconds for it.
-        $allIn = $true
-        foreach ($i in $low) { foreach ($d in @($deps[$i])) { if ($d -and $low -notcontains $d) { $allIn = $false } } }
-        $argList = @('uninstall') + $ids + @('-y', '--skip-powershell', '--skip-autouninstaller')
-        if ($allIn) { $argList += '-x' }
+    Write-Host '  Chocolatey may wait 20 seconds on "uninstall ... as well?". That is expected.' -ForegroundColor DarkGray
 
-        Write-Log ("=== choco record removal {0} ===" -f ($ids -join ' '))
-        $r = Invoke-Logged 'choco' $argList
-        if ($r.Code -eq 0) { Write-Host ("  OK      {0}" -f ($ids -join ', ')) -ForegroundColor Green }
-        else { Write-Host ("  FAILED  {0}   (exit code {1})" -f ($ids -join ', '), $r.Code) -ForegroundColor Red }
+    for ($si = 0; $si -lt $sets.Count; $si++) {
+        $s = $sets[$si]
+        $keepItem = $groups[$pick[$si] - 1].Keep
+        $before = @(Get-InstallDirs $keepItem)
+
+        # One package per command, the package that needs the others first.
+        # Never use -x (--force-dependencies): dependencies removed that way
+        # can still run their own uninstall script, which removes the
+        # program itself (this is how a Discord install was lost).
+        foreach ($t in $s) {
+            $argList = @('uninstall', $t.Id, '-y', '--skip-powershell', '--skip-autouninstaller', '--skip-hooks')
+            Write-Log ("=== choco record removal {0} ===" -f $t.Id)
+            $r = Invoke-Logged 'choco' $argList
+            if ($r.Code -eq 0) { Write-Host ("  OK      {0}" -f $t.Id) -ForegroundColor Green }
+            else { Write-Host ("  FAILED  {0}   (exit code {1})" -f $t.Id, $r.Code) -ForegroundColor Red }
+        }
+
+        # Safety net: the program must still be there. Stop if it is not.
+        $script:ArpCache = $null
+        $gone = @($before | Where-Object { -not (Test-Path -LiteralPath $_) })
+        if ($before.Count -gt 0 -and $gone.Count -eq $before.Count) {
+            Write-Host ''
+            Write-Host ("  STOPPED: {0} is no longer installed after removing its Chocolatey record." -f $keepItem.Name) -ForegroundColor Red
+            Write-Host ("  Reinstall it from a normal prompt: winget install --id {0}" -f $keepItem.Id) -ForegroundColor Red
+            Write-Host '  Nothing else was removed.' -ForegroundColor Red
+            Write-Log ("record removal stopped, {0} disappeared" -f $keepItem.Id)
+            return
+        }
     }
 }
 
