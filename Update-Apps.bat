@@ -13,8 +13,13 @@
 ;)
 ;set "PS1=%TEMP%\UpdateApps_%RANDOM%.ps1"
 ;findstr /v "^;" "%~f0" > "%PS1%"
-;powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%"
+;powershell -NoProfile -ExecutionPolicy Bypass -File "%PS1%" "%~f0"
+;set "RC=%errorlevel%"
 ;del "%PS1%" >nul 2>&1
+;rem Exit code 42: PowerShell downloaded a newer version next to this file.
+;rem cmd.exe reads a .bat while running it, so the swap and restart run
+;rem inside one block that is parsed in full before the file changes.
+;if "%RC%"=="42" if exist "%~f0.new" (move /y "%~f0.new" "%~f0" >nul && start "" "%~f0" & exit /b)
 ;exit /b
 # ============================================================
 #  Update-Apps  -  interactive winget + Chocolatey updater
@@ -22,6 +27,15 @@
 
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+
+# Set by the release workflow; 'dev' in a git checkout.
+$AppVersion = 'dev'
+# Path of the .bat itself, passed in by the launcher.
+$SelfPath = [string]$args[0]
+
+# Check GitHub for a newer release at start. Set to $false to turn off.
+$UpdateCheck = $true
+$UpdateRepo  = 'Pondake/update-apps'
 try { $Host.UI.RawUI.WindowTitle = 'Update-Apps' } catch {}
 
 $LogFile = Join-Path $env:TEMP ("Update-Apps_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
@@ -35,6 +49,87 @@ function Remove-OldLogs {
         Sort-Object LastWriteTime -Descending |
         Select-Object -Skip ([Math]::Max($KeepLogs - 1, 0)))
     foreach ($f in $old) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+}
+
+# ------------------------------------------------------------
+#  Self-update from GitHub releases
+# ------------------------------------------------------------
+# -1, 0 or 1 for tags like v2026.12.09.3.
+function Compare-AppVersion($a, $b) {
+    $x = Get-VerParts $a
+    $y = Get-VerParts $b
+    if (($null -eq $x) -or ($null -eq $y)) { return 0 }
+    $n = [Math]::Max($x.Count, $y.Count)
+    for ($i = 0; $i -lt $n; $i++) {
+        $p = 0; if ($i -lt $x.Count) { $p = $x[$i] }
+        $q = 0; if ($i -lt $y.Count) { $q = $y[$i] }
+        if ($p -lt $q) { return -1 }
+        if ($p -gt $q) { return 1 }
+    }
+    return 0
+}
+
+function Get-LatestRelease {
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+    $url = "https://api.github.com/repos/$UpdateRepo/releases/latest"
+    $rel = Invoke-RestMethod -Uri $url -Headers @{ 'User-Agent' = 'Update-Apps'; 'Accept' = 'application/vnd.github+json' } -TimeoutSec 8 -ErrorAction Stop
+    $asset = @($rel.assets | Where-Object { $_.name -eq 'Update-Apps.bat' }) | Select-Object -First 1
+    if (-not $asset) { return $null }
+    $sha = ''
+    $m = [regex]::Match([string]$rel.body, '\b([0-9a-fA-F]{64})\b')
+    if ($m.Success) { $sha = $m.Groups[1].Value.ToLower() }
+    return [pscustomobject]@{ Tag = [string]$rel.tag_name; Url = [string]$asset.browser_download_url; Sha = $sha; Page = [string]$rel.html_url }
+}
+
+# Returns $true when a newer version is ready next to this file as
+# "<name>.new"; the launcher then swaps it in and restarts.
+function Invoke-SelfUpdate {
+    if (-not $UpdateCheck) { return $false }
+    if ($AppVersion -eq 'dev') {
+        Write-Host '  version     : dev build (git checkout), update check skipped' -ForegroundColor DarkGray
+        return $false
+    }
+    if (-not $SelfPath -or -not (Test-Path -LiteralPath $SelfPath)) { return $false }
+
+    $rel = $null
+    try { $rel = Get-LatestRelease } catch {
+        Write-Host '  version     : could not reach GitHub, update check skipped' -ForegroundColor DarkGray
+        Write-Log ("update check failed: {0}" -f $_.Exception.Message)
+        return $false
+    }
+    if (-not $rel -or (Compare-AppVersion $AppVersion $rel.Tag) -ge 0) {
+        Write-Host ("  version     : {0} (latest)" -f $AppVersion) -ForegroundColor Green
+        return $false
+    }
+
+    Write-Host ("  version     : {0}, new version {1} available" -f $AppVersion, $rel.Tag) -ForegroundColor Yellow
+    Write-Host ("                {0}" -f $rel.Page) -ForegroundColor DarkGray
+    $in = ([string](Read-Host '  Update now? [Y/n]')).Trim()
+    if ($in -match '^[Nn]') { return $false }
+
+    $new = $SelfPath + '.new'
+    try {
+        Invoke-WebRequest -Uri $rel.Url -OutFile $new -UseBasicParsing -Headers @{ 'User-Agent' = 'Update-Apps' } -TimeoutSec 60 -ErrorAction Stop
+        $bytes = [IO.File]::ReadAllBytes($new)
+        $text  = [Text.Encoding]::ASCII.GetString($bytes)
+        if ($bytes.Length -lt 10000 -or -not $text.StartsWith(';@echo off') -or $text -notmatch "\`$AppVersion = '") {
+            throw 'the download does not look like Update-Apps.bat'
+        }
+        if ($rel.Sha) {
+            $sha = (Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash.ToLower()
+            if ($sha -ne $rel.Sha) { throw 'SHA-256 does not match the release notes' }
+        }
+    } catch {
+        Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+        Write-Host ("  Update failed: {0}. Continuing with {1}." -f $_.Exception.Message, $AppVersion) -ForegroundColor Red
+        Write-Log ("self-update failed: {0}" -f $_.Exception.Message)
+        Start-Sleep -Seconds 2
+        return $false
+    }
+    Write-Log ("self-update {0} -> {1}" -f $AppVersion, $rel.Tag)
+    Write-Host ("  Downloaded {0}. Restarting..." -f $rel.Tag) -ForegroundColor Green
+    Start-Sleep -Seconds 1
+    return $true
 }
 
 # Packages you never want touched. Substring match on name or id.
@@ -935,6 +1030,8 @@ if ($hasChoco) { $cTxt = 'found'; $cCol = 'Green' }
 
 Write-Host ("  winget      : {0}" -f $wTxt) -ForegroundColor $wCol
 Write-Host ("  chocolatey  : {0}" -f $cTxt) -ForegroundColor $cCol
+
+if (Invoke-SelfUpdate) { exit 42 }
 
 if (-not $hasWinget -and -not $hasChoco) {
     Write-Host ''

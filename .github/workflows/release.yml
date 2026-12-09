@@ -33,10 +33,23 @@ jobs:
             exit 1
           fi
 
+      - name: Stamp version
+        id: version
+        run: |
+          # The script compares this with the latest release to update itself.
+          tag="v$(date -u +%Y.%m.%d).${GITHUB_RUN_NUMBER}"
+          if ! grep -q "^\$AppVersion = 'dev'"$'\r'"\$" Update-Apps.bat; then
+            echo "Placeholder line \$AppVersion = 'dev' not found" >&2
+            exit 1
+          fi
+          sed -i "s/^\$AppVersion = 'dev'\r\$/\$AppVersion = '$tag'\r/" Update-Apps.bat
+          grep -q "^\$AppVersion = '$tag'"$'\r'"\$" Update-Apps.bat
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - name: Build notes
         id: notes
         run: |
-          tag="v$(date -u +%Y.%m.%d).${GITHUB_RUN_NUMBER}"
+          tag="${{ steps.version.outputs.tag }}"
           prev="$(git describe --tags --abbrev=0 2>/dev/null || true)"
           range="${prev:+$prev..}HEAD"
           sha="$(sha256sum Update-Apps.bat | cut -d' ' -f1)"
@@ -51,14 +64,13 @@ jobs:
             echo
             echo "SHA-256 \`Update-Apps.bat\`: \`$sha\`"
           } > notes.md
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ steps.notes.outputs.tag }}" Update-Apps.bat \
+          gh release create "${{ steps.version.outputs.tag }}" Update-Apps.bat \
             --target "$GITHUB_SHA" \
-            --title "${{ steps.notes.outputs.tag }}" \
+            --title "${{ steps.version.outputs.tag }}" \
             --notes-file notes.md \
             --latest
