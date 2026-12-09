@@ -62,7 +62,8 @@ off.
 - **Running programs detected.** Before installing, you see which selected
   programs are still open, and you can skip or close them.
 - **Clear results.** Each update ends as updated, already up to date, needs a
-  restart, or failed, with the path to the installer log.
+  restart, or failed. Failures show the installer log and, for known causes,
+  what to do next. A busy Windows Installer (error 1618) gets one retry.
 - **No surprise pauses.** Clicking in the window does not freeze the script.
 - **Tidy logs.** Every run writes a UTF-8 log to `%TEMP%`; only the last 10
   are kept.
@@ -106,19 +107,26 @@ The same program often shows up more than once:
 
 | Case | Example | What happens |
 | --- | --- | --- |
-| winget sees a program that Chocolatey installed | `Git.Git` (winget) + `git.install` (choco) | The winget entry stays, the Chocolatey one is hidden |
-| Chocolatey meta package + its dependency | `starship` + `starship.install` | The meta package stays (upgrading it upgrades the dependency) |
+| winget sees a program that Chocolatey installed | `Git.Git` (winget) + `git` + `git.install` (choco) | The winget entry stays, the Chocolatey ones are hidden |
+| Chocolatey packages that depend on each other | `python` > `python3` > `python314` | The top package stays (upgrading it upgrades the rest) |
 | winget lists the same Id twice | per-user and machine-wide install | The first stays, the rest are reported |
 
-A winget entry and a Chocolatey package count as the same program when the
-Chocolatey id (without `.install`, `.portable` and similar) matches part of
-the winget id or name, **and** the installed versions are equal.
+Chocolatey packages are grouped by the dependencies in their `.nuspec`. A
+group counts as the same program as a winget entry when:
+
+1. Chocolatey's own record of the Uninstall entry it created
+   (`.chocolatey\<id>.<version>\.registry`) has the name winget shows, or
+2. the names match after dropping versions and punctuation
+   (`Notepad++ (64-bit x64)` = `notepadplusplus`, `GitHub Desktop` =
+   `github-desktop`), with equal versions when the winget name holds one, or
+3. the Chocolatey id matches part of the winget Id and the versions are equal.
 
 After the updates, a second round lists the duplicates. For the
-winget + Chocolatey case it can remove the Chocolatey record with
-`choco uninstall <id> --skip-powershell --skip-autouninstaller`. The program
-itself stays installed, and from then on only winget updates it. Nothing is
-removed until you type `y`.
+winget + Chocolatey case it can remove the Chocolatey records with
+`choco uninstall <ids> --skip-powershell --skip-autouninstaller`. The program
+itself stays installed, and from then on only winget updates it. Records that
+another Chocolatey package depends on (for example `git`, needed by
+`gitextensions`) are kept. Nothing is removed until you type `y`.
 
 </details>
 
@@ -126,9 +134,11 @@ removed until you type `y`.
 <summary><b>Running programs</b></summary>
 
 Installers often fail while their program is open, for example Git with an
-open Git Bash. Before installing, the script finds each program's install
-folder in the Windows Uninstall registry and checks for processes that run
-from it. If it finds any, you choose:
+open Git Bash. Some installers also close the program themselves. Before
+installing, the script looks for processes that run from the program's
+folders (Windows Uninstall registry, Chocolatey's install record, and the
+Store/MSIX package folder), or that carry the program's own name, such as
+`claude.exe`. If it finds any, you choose:
 
 - **Enter**: try anyway
 - **S**: skip those programs

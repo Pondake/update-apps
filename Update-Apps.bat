@@ -160,10 +160,16 @@ function Read-WingetTable($raw) {
         if ($iAv -ge 0 -and $l.Length -gt $iAv) {
             $new = $l.Substring($iAv, [Math]::Min($iSrc - $iAv, $l.Length - $iAv)).Trim()
         }
+        $id  = $l.Substring($iId, [Math]::Min($iVer - $iId, $l.Length - $iId)).Trim()
+        $ver = $l.Substring($iVer, [Math]::Min($iVerEnd - $iVer, $l.Length - $iVer)).Trim()
+        # Ids never contain spaces. This drops footer text such as
+        # "1 package(s) have pins that prevent upgrade..." that winget
+        # sometimes prints right under the table.
+        if (-not $id -or -not $ver -or $id -match '\s') { continue }
         $rows += [pscustomobject]@{
             Name      = $l.Substring(0, $iId).Trim()
-            Id        = $l.Substring($iId, [Math]::Min($iVer - $iId, $l.Length - $iId)).Trim()
-            Version   = $l.Substring($iVer, [Math]::Min($iVerEnd - $iVer, $l.Length - $iVer)).Trim()
+            Id        = $id
+            Version   = $ver
             Available = $new
         }
     }
@@ -274,8 +280,70 @@ function Get-ChocoUpgrades {
 #  the same Id twice. Only one entry per app is updated; the rest
 #  are reported for a second round.
 # ------------------------------------------------------------
+$ChocoRoot = $env:ChocolateyInstall
+if (-not $ChocoRoot) { $ChocoRoot = Join-Path $env:ProgramData 'chocolatey' }
+$script:ChocoDepCache  = $null
+$script:ChocoSnapCache = @{}
+
 function Get-ChocoBase($id) {
     return (([string]$id).ToLower() -replace '\.(install|portable|app|commandline)$', '')
+}
+
+# Lower-case name without versions, "(64-bit)" and punctuation, so
+# "Notepad++ (64-bit x64)" and "notepadplusplus" compare equal.
+function Get-NormName($s) {
+    $t = ([string]$s).ToLower() -replace '\(.*?\)', ' '
+    $t = $t -replace '\bv?\d+(\.\d+)+\S*', ' '
+    $t = $t -replace '\+\+', 'plusplus'
+    return ($t -replace '[^a-z0-9]', '')
+}
+
+function Test-HasVersion($s) {
+    return ((([string]$s) -replace '\(.*?\)', '') -match '\d+\.\d+')
+}
+
+# Installed Chocolatey packages and the ids they depend on, from the
+# .nuspec files in the lib folder. Keys and values are lower-case.
+function Get-ChocoDepMap {
+    if ($null -ne $script:ChocoDepCache) { return $script:ChocoDepCache }
+    $map = @{}
+    foreach ($d in @(Get-ChildItem -Path (Join-Path $ChocoRoot 'lib') -Directory -ErrorAction SilentlyContinue)) {
+        $deps = @()
+        $nus = Join-Path $d.FullName ($d.Name + '.nuspec')
+        if (Test-Path -LiteralPath $nus) {
+            try {
+                $x = New-Object System.Xml.XmlDocument
+                $x.Load($nus)
+                $deps = @($x.GetElementsByTagName('dependency') | ForEach-Object { ([string]$_.GetAttribute('id')).ToLower() } | Where-Object { $_ })
+            } catch {}
+        }
+        $map[$d.Name.ToLower()] = $deps
+    }
+    $script:ChocoDepCache = $map
+    return $map
+}
+
+# Chocolatey records which Uninstall entries a package created in
+# .chocolatey\<id>.<version>\.registry. Returns their names and folders.
+function Get-ChocoSnapshot($id, $version) {
+    $k = ("{0}|{1}" -f $id, $version).ToLower()
+    if ($script:ChocoSnapCache.ContainsKey($k)) { return $script:ChocoSnapCache[$k] }
+    $out = @()
+    $f = Join-Path $ChocoRoot (".chocolatey\{0}.{1}\.registry" -f $id, $version)
+    if (Test-Path -LiteralPath $f) {
+        try {
+            $x = New-Object System.Xml.XmlDocument
+            $x.Load($f)
+            foreach ($key in @($x.GetElementsByTagName('key'))) {
+                $dir = ''
+                $loc = $key.SelectSingleNode('InstallLocation')
+                if ($loc) { $dir = ([string]$loc.InnerText).Trim('"', ' ').TrimEnd('\') }
+                $out += [pscustomobject]@{ Name = [string]$key.GetAttribute('displayName'); Dir = $dir }
+            }
+        } catch {}
+    }
+    $script:ChocoSnapCache[$k] = $out
+    return $out
 }
 
 function Test-SameVersion($a, $b) {
@@ -291,44 +359,118 @@ function Test-SameVersion($a, $b) {
     return $true
 }
 
+# Chocolatey packages that belong together: a meta package and what it
+# depends on (git + git.install, python + python3 + python314). Returns
+# lists of items; the first item of each list is the one others need.
+function Get-ChocoGroups($choco) {
+    $deps = Get-ChocoDepMap
+    $byId = @{}
+    foreach ($c in $choco) { $byId[$c.Id.ToLower()] = $c }
+    $grp = @{}
+    foreach ($id in $byId.Keys) { $grp[$id] = $id }
+
+    $changed = $true
+    while ($changed) {
+        $changed = $false
+        foreach ($a in @($byId.Keys)) {
+            $links = @($deps[$a]) + @(Get-ChocoBase $a)
+            foreach ($b in $links) {
+                if (-not $b -or $b -eq $a -or -not $byId.ContainsKey($b)) { continue }
+                $ga = $grp[$a]; $gb = $grp[$b]
+                if ($ga -eq $gb) { continue }
+                foreach ($k in @($grp.Keys)) { if ($grp[$k] -eq $gb) { $grp[$k] = $ga } }
+                $changed = $true
+            }
+        }
+    }
+
+    $lists = @()
+    foreach ($g in ($byId.Keys | Group-Object { $grp[$_] })) {
+        $ids = @($g.Group)
+        $needed = @()
+        foreach ($i in $ids) { $needed += @($deps[$i] | Where-Object { $ids -contains $_ }) }
+        $roots = @($ids | Where-Object { $needed -notcontains $_ } | Sort-Object Length)
+        $order = @($roots) + @($ids | Where-Object { $roots -notcontains $_ } | Sort-Object Length)
+        $lists += ,@($order | ForEach-Object { $byId[$_] })
+    }
+    return ,$lists
+}
+
+# 2 = Chocolatey recorded the same Uninstall entry winget shows,
+# 1 = same name (and same version when the name holds one), 0 = no.
+function Get-MatchScore($w, $group) {
+    $wName = ([string]$w.Name).ToLower()
+    foreach ($c in $group) {
+        foreach ($s in (Get-ChocoSnapshot $c.Id $c.Current)) {
+            if ($s.Name -and $s.Name.ToLower() -eq $wName) { return 2 }
+        }
+    }
+    $norms = @($group | ForEach-Object { Get-NormName (Get-ChocoBase $_.Id) } | Where-Object { $_.Length -ge 2 })
+    $sameVer = $false
+    foreach ($c in $group) { if (Test-SameVersion $c.Current $w.Current) { $sameVer = $true } }
+
+    $wn = Get-NormName $w.Name
+    if ($wn -and ($norms -contains $wn) -and ($sameVer -or -not (Test-HasVersion $w.Name))) { return 1 }
+
+    $parts = @($w.Id.Split('.') | ForEach-Object { Get-NormName $_ })
+    foreach ($n in $norms) { if (($parts -contains $n) -and $sameVer) { return 1 } }
+    return 0
+}
+
 function Split-Duplicates($items) {
     $winget = @($items | Where-Object { $_.Mgr -eq 'winget' })
     $choco  = @($items | Where-Object { $_.Mgr -eq 'choco' })
+    $keep = @(); $groups = @()
 
-    foreach ($w in $winget) { $w | Add-Member -NotePropertyName Key -NotePropertyValue ('w:' + $w.Id.ToLower()) -Force }
-
-    foreach ($g in ($choco | Group-Object { Get-ChocoBase $_.Id })) {
-        $base = $g.Name
-        $key  = 'c:' + $base
-        foreach ($w in $winget) {
-            $words = @($w.Id.ToLower().Split('.')) + @(([string]$w.Name).ToLower().Trim())
-            if ($words -notcontains $base) { continue }
-            $sameVer = $false
-            foreach ($c in $g.Group) { if (Test-SameVersion $c.Current $w.Current) { $sameVer = $true } }
-            if ($sameVer) { $key = $w.Key; break }
+    # winget Id listed twice: keep the first.
+    $wKeep = @()
+    foreach ($g in ($winget | Group-Object { $_.Id.ToLower() })) {
+        $wKeep += $g.Group[0]
+        if ($g.Count -gt 1) {
+            $groups += [pscustomobject]@{ Type = 'winget-twice'; Keep = $g.Group[0]; Extra = @($g.Group | Select-Object -Skip 1); Blocker = '' }
         }
-        foreach ($c in $g.Group) { $c | Add-Member -NotePropertyName Key -NotePropertyValue $key -Force }
     }
 
-    $keep = @(); $groups = @()
-    foreach ($g in (@($winget + $choco) | Group-Object Key)) {
-        if ($g.Count -eq 1) { $keep += $g.Group[0]; continue }
-
-        $members = @($g.Group)
-        $first = $members | Where-Object { $_.Mgr -eq 'winget' } | Select-Object -First 1
-        if (-not $first) {
-            $base  = Get-ChocoBase $members[0].Id
-            $first = $members | Where-Object { $_.Id.ToLower() -eq $base } | Select-Object -First 1
+    # Attach each Chocolatey group to the winget entry it matches best.
+    $cGroups = Get-ChocoGroups $choco
+    $claimed = @{}
+    $attached = @{}
+    foreach ($level in 2, 1) {
+        for ($i = 0; $i -lt $cGroups.Count; $i++) {
+            if ($attached.ContainsKey($i)) { continue }
+            foreach ($w in $wKeep) {
+                if ($claimed.ContainsKey($w.Id)) { continue }
+                if ((Get-MatchScore $w $cGroups[$i]) -eq $level) { $claimed[$w.Id] = $i; $attached[$i] = $w; break }
+            }
         }
-        if (-not $first) { $first = $members[0] }
-        $extra = @($members | Where-Object { -not [object]::ReferenceEquals($_, $first) })
+    }
 
-        $type = 'cross'
-        if (@($members | Where-Object { $_.Mgr -eq 'winget' }).Count -eq 0) { $type = 'choco-meta' }
-        elseif (@($members | Where-Object { $_.Mgr -eq 'choco' }).Count -eq 0) { $type = 'winget-twice' }
+    foreach ($w in $wKeep) {
+        $keep += $w
+        if ($claimed.ContainsKey($w.Id)) {
+            $groups += [pscustomobject]@{ Type = 'cross'; Keep = $w; Extra = @($cGroups[$claimed[$w.Id]]); Blocker = '' }
+        }
+    }
+    for ($i = 0; $i -lt $cGroups.Count; $i++) {
+        if ($attached.ContainsKey($i)) { continue }
+        $g = @($cGroups[$i])
+        $keep += $g[0]
+        if ($g.Count -gt 1) {
+            $groups += [pscustomobject]@{ Type = 'choco-meta'; Keep = $g[0]; Extra = @($g | Select-Object -Skip 1); Blocker = '' }
+        }
+    }
 
-        $keep += $first
-        $groups += [pscustomobject]@{ Type = $type; Keep = $first; Extra = $extra }
+    # A Chocolatey record that another installed package depends on
+    # cannot be removed (gitextensions needs git, for example).
+    $deps = Get-ChocoDepMap
+    foreach ($g in ($groups | Where-Object { $_.Type -eq 'cross' })) {
+        $ids = @($g.Extra | ForEach-Object { $_.Id.ToLower() })
+        $users = @()
+        foreach ($k in $deps.Keys) {
+            if ($ids -contains $k) { continue }
+            foreach ($d in $deps[$k]) { if ($ids -contains $d) { $users += $k } }
+        }
+        $g.Blocker = (@($users | Sort-Object -Unique) -join ', ')
     }
     return [pscustomobject]@{ Items = $keep; Groups = $groups }
 }
@@ -347,6 +489,9 @@ function Show-DuplicateList($groups) {
         foreach ($e in $g.Extra) {
             Write-Host ("        extra  {0,-7}{1,-32} {2}" -f $e.Mgr, $e.Id, $e.Current) -ForegroundColor Yellow
         }
+        if ($g.Blocker) {
+            Write-Host ("        kept: Chocolatey package {0} depends on it" -f $g.Blocker) -ForegroundColor DarkGray
+        }
     }
 }
 
@@ -359,7 +504,9 @@ function Invoke-DedupRound($groups) {
     Show-DuplicateList $groups
 
     $fixable = @()
-    for ($i = 0; $i -lt $groups.Count; $i++) { if ($groups[$i].Type -eq 'cross') { $fixable += ($i + 1) } }
+    for ($i = 0; $i -lt $groups.Count; $i++) {
+        if ($groups[$i].Type -eq 'cross' -and -not $groups[$i].Blocker) { $fixable += ($i + 1) }
+    }
 
     $twice = @($groups | Where-Object { $_.Type -eq 'winget-twice' })
     if ($twice.Count -gt 0) {
@@ -389,24 +536,30 @@ function Invoke-DedupRound($groups) {
     $pick = @($pick | Sort-Object -Unique)
     if ($pick.Count -eq 0) { Write-Host '  Nothing valid picked. Skipped.' -ForegroundColor Yellow; return }
 
-    $todo = @()
-    foreach ($n in $pick) {
-        # Meta package first, then its .install/.portable dependency.
-        $todo += @($groups[$n - 1].Extra | Where-Object { $_.Mgr -eq 'choco' } |
-            Sort-Object @{ Expression = { if ($_.Id.ToLower() -eq (Get-ChocoBase $_.Id)) { 0 } else { 1 } } })
-    }
+    $sets = @($pick | ForEach-Object { ,@($groups[$_ - 1].Extra | Where-Object { $_.Mgr -eq 'choco' }) })
 
     Write-Host ''
     Write-Host '  This removes these Chocolatey records (program files are not touched):' -ForegroundColor Yellow
-    foreach ($t in $todo) { Write-Host ("   - {0}" -f $t.Id) -ForegroundColor Yellow }
+    foreach ($s in $sets) { Write-Host ("   - {0}" -f (($s | ForEach-Object { $_.Id }) -join ', ')) -ForegroundColor Yellow }
     $ok = ([string](Read-Host '  Continue? [y/N]')).Trim()
     if ($ok -notmatch '^[Yy]') { Write-Host '  Skipped.' -ForegroundColor DarkGray; return }
 
-    foreach ($t in $todo) {
-        Write-Log ("=== choco record removal {0} ===" -f $t.Id)
-        $r = Invoke-Logged 'choco' @('uninstall', $t.Id, '-y', '--skip-powershell', '--skip-autouninstaller')
-        if ($r.Code -eq 0) { Write-Host ("  OK      {0}" -f $t.Id) -ForegroundColor Green }
-        else { Write-Host ("  FAILED  {0}   (exit code {1})" -f $t.Id, $r.Code) -ForegroundColor Red }
+    $deps = Get-ChocoDepMap
+    foreach ($s in $sets) {
+        $ids = @($s | ForEach-Object { $_.Id })
+        $low = @($ids | ForEach-Object { $_.ToLower() })
+        # One command per program. When every dependency of these packages
+        # is in the set, -x answers choco's "uninstall git.install as
+        # well?" question instead of waiting 20 seconds for it.
+        $allIn = $true
+        foreach ($i in $low) { foreach ($d in @($deps[$i])) { if ($d -and $low -notcontains $d) { $allIn = $false } } }
+        $argList = @('uninstall') + $ids + @('-y', '--skip-powershell', '--skip-autouninstaller')
+        if ($allIn) { $argList += '-x' }
+
+        Write-Log ("=== choco record removal {0} ===" -f ($ids -join ' '))
+        $r = Invoke-Logged 'choco' $argList
+        if ($r.Code -eq 0) { Write-Host ("  OK      {0}" -f ($ids -join ', ')) -ForegroundColor Green }
+        else { Write-Host ("  FAILED  {0}   (exit code {1})" -f ($ids -join ', '), $r.Code) -ForegroundColor Red }
     }
 }
 
@@ -518,15 +671,28 @@ function Get-Outcome($mgr, $code, $text) {
     return 'failed'
 }
 
+# Short advice for failures that have a known cause.
+function Get-FailHint($id, $text) {
+    if ($text -match 'install technology is different') { return 'Installed with another installer type. Uninstall it, then install the new version.' }
+    if ($text -match 'cannot be run from an administrator context') { return ("Needs a normal, non-admin prompt: winget upgrade --id {0}" -f $id) }
+    if ($text -match 'hash does not match|hashes do not match|did not meet .* checksum') { return 'Download did not match its checksum. Try again later.' }
+    if ($text -match 'Another installation is already in progress') { return 'Another installer was busy. Run again later.' }
+    if ($text -match 'exit code: 1603') { return 'The installer itself failed (1603). Its log has the details.' }
+    if ($text -match 'Uninstall failed') { return 'The old version could not be removed first.' }
+    if ($text -match 'depends on it') { return 'Another Chocolatey package depends on it.' }
+    return ''
+}
+
 # ------------------------------------------------------------
 #  Running programs
 #  Installers often fail when the program is still open (Git with an
 #  open Git Bash, for example). Find the install folder in the
 #  Uninstall registry and look for processes running from it.
 # ------------------------------------------------------------
-$script:ArpCache = $null
+$script:ArpCache  = $null
+$script:AppxCache = $null
 
-function Get-InstallDir($it) {
+function Get-ArpEntries {
     if ($null -eq $script:ArpCache) {
         $script:ArpCache = @(Get-ItemProperty @(
             'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -534,32 +700,77 @@ function Get-InstallDir($it) {
             'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
         ) -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName })
     }
-    $name = $it.Name
-    if ($it.Mgr -eq 'choco') { $name = Get-ChocoBase $it.Id }
-    if (-not $name) { return $null }
+    return $script:ArpCache
+}
 
-    $e = $script:ArpCache | Where-Object { $_.DisplayName -eq $name } | Select-Object -First 1
-    if (-not $e -and $name.Contains($Ellipsis)) {
-        $pre = $name.Substring(0, $name.IndexOf($Ellipsis))
-        $e = $script:ArpCache | Where-Object { $_.DisplayName -like "$pre*" } | Select-Object -First 1
+# MSIX/Store apps have no Uninstall entry; their files live under
+# WindowsApps. Claude, for example, is installed that way.
+function Get-AppxEntries {
+    if ($null -eq $script:AppxCache) {
+        $script:AppxCache = @()
+        try { $script:AppxCache = @(Get-AppxPackage -ErrorAction Stop | Where-Object { $_.InstallLocation -and -not $_.IsFramework }) } catch {}
     }
-    if (-not $e) { return $null }
+    return $script:AppxCache
+}
 
-    $dir = [string]$e.InstallLocation
-    if (-not $dir -and $e.DisplayIcon) {
-        $icon = ([string]$e.DisplayIcon -replace ',\s*-?\d+$', '').Trim('"', ' ')
-        if ($icon) { $dir = Split-Path $icon -Parent }
-    }
-    if (-not $dir) { return $null }
-    $dir = $dir.Trim('"', ' ').TrimEnd('\')
-    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
-
+function Test-UsableDir($dir) {
+    if (-not $dir) { return $false }
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $false }
     # Never treat a shared root as one program's folder.
     $roots = @($env:SystemDrive, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData,
                $env:windir, "$env:windir\System32", $env:LOCALAPPDATA, "$env:LOCALAPPDATA\Programs",
-               $env:APPDATA, $env:USERPROFILE) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
-    if ($roots -contains $dir) { return $null }
-    return $dir
+               $env:APPDATA, $env:USERPROFILE, "$env:ProgramFiles\WindowsApps") |
+        Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+    return ($roots -notcontains $dir)
+}
+
+function Get-ArpDir($e) {
+    $dir = [string]$e.InstallLocation
+    if (-not $dir -and $e.DisplayIcon) {
+        $icon = ([string]$e.DisplayIcon -replace ',\s*-?\d+$', '').Trim('"', ' ')
+        if ($icon) { try { $dir = Split-Path $icon -Parent } catch {} }
+    }
+    if (-not $dir) { return $null }
+    return $dir.Trim('"', ' ').TrimEnd('\')
+}
+
+# Names a program can go by: its display name, the Chocolatey id
+# without suffix, the last part of the winget Id.
+function Get-ItemNames($it, [switch]$NoIdPart) {
+    $names = @()
+    if ($it.Mgr -eq 'choco') {
+        $names += Get-ChocoBase $it.Id
+        foreach ($s in (Get-ChocoSnapshot $it.Id $it.Current)) { $names += $s.Name }
+    } else {
+        $names += $it.Name
+        if (-not $NoIdPart) { $names += @($it.Id.Split('.'))[-1] }
+    }
+    return @($names | Where-Object { $_ } | ForEach-Object { $_.ToLower() } | Sort-Object -Unique)
+}
+
+# Every folder the program may run from.
+function Get-InstallDirs($it) {
+    $dirs  = @()
+    $names = @(Get-ItemNames $it)
+    $keys  = @($names | ForEach-Object { Get-NormName $_ } | Where-Object { $_.Length -ge 3 })
+
+    if ($it.Mgr -eq 'choco') {
+        foreach ($s in (Get-ChocoSnapshot $it.Id $it.Current)) { $dirs += $s.Dir }
+    }
+    foreach ($e in (Get-ArpEntries)) {
+        $dn = ([string]$e.DisplayName).ToLower()
+        $hit = $names -contains $dn
+        if (-not $hit -and $it.Name -and $it.Name.Contains($Ellipsis)) {
+            $hit = $dn.StartsWith($it.Name.Substring(0, $it.Name.IndexOf($Ellipsis)).ToLower())
+        }
+        if ($hit) { $dirs += Get-ArpDir $e }
+    }
+    foreach ($a in (Get-AppxEntries)) {
+        $parts = @(([string]$a.Name).Split('.') | ForEach-Object { Get-NormName $_ })
+        foreach ($k in $keys) { if ($parts -contains $k) { $dirs += ([string]$a.InstallLocation).TrimEnd('\'); break } }
+    }
+    return @($dirs | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') } |
+        Sort-Object -Unique | Where-Object { Test-UsableDir $_ })
 }
 
 function Get-BusyApps($todo) {
@@ -574,9 +785,17 @@ function Get-BusyApps($todo) {
     }
     $busy = @()
     foreach ($it in $todo) {
-        $dir = Get-InstallDir $it
-        if (-not $dir) { continue }
-        $hit = @($procs | Where-Object { $_.FilePath.StartsWith($dir + '\', [StringComparison]::OrdinalIgnoreCase) })
+        $dirs = @(Get-InstallDirs $it)
+        # Fallback: a process with the program's own name (claude.exe for
+        # "claude"), for installs whose folder could not be found.
+        $pn = @(Get-ItemNames $it -NoIdPart | ForEach-Object { ($_ -replace '\s*\(.*?\)', '' -replace '\s+v?\d+(\.\d+)+.*$', '').Trim() } |
+            Where-Object { $_.Length -ge 3 })
+        $hit = @($procs | Where-Object {
+            $fp = $_.FilePath
+            $inDir = $false
+            foreach ($d in $dirs) { if ($fp.StartsWith($d + '\', [StringComparison]::OrdinalIgnoreCase)) { $inDir = $true; break } }
+            $inDir -or ($pn -contains $_.ProcessName.ToLower())
+        })
         if ($hit.Count -gt 0) { $busy += [pscustomobject]@{ Item = $it; Procs = $hit } }
     }
     return $busy
@@ -634,20 +853,31 @@ function Install-Selected($items) {
         Write-Log ("=== upgrading {0} {1} : {2} -> {3} ===" -f $it.Mgr, $it.Id, $it.Current, $it.Available)
 
         if ($it.Mgr -eq 'winget') {
-            $r = Invoke-Logged 'winget' @('upgrade', '--id', $it.Id, '--exact', '--silent', '--include-unknown',
+            $cmd = @('upgrade', '--id', $it.Id, '--exact', '--silent', '--include-unknown',
                 '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
         } else {
-            $r = Invoke-Logged 'choco' @('upgrade', $it.Id, '-y', '--no-progress')
+            $cmd = @('upgrade', $it.Id, '-y', '--no-progress')
         }
-
+        $r = Invoke-Logged $it.Mgr $cmd
         $outcome = Get-Outcome $it.Mgr $r.Code $r.Text
+
+        # MSI error 1618: another installer (often Windows Update or the
+        # previous package finishing) holds the lock. Wait and retry once.
+        if ($outcome -eq 'failed' -and $r.Text -match 'Another installation is already in progress|exit code: 1618') {
+            Write-Host '  Another installer is busy. Retrying in 30 seconds...' -ForegroundColor Yellow
+            Start-Sleep -Seconds 30
+            $r = Invoke-Logged $it.Mgr $cmd
+            $outcome = Get-Outcome $it.Mgr $r.Code $r.Text
+        }
         $instLog = ''
         $m = [regex]::Match($r.Text, 'Installer log is available at:\s*(.+)')
         if ($m.Success) { $instLog = $m.Groups[1].Value.Trim() }
         elseif ($outcome -eq 'failed' -and $it.Mgr -eq 'choco') { $instLog = "$env:ProgramData\chocolatey\logs\chocolatey.log" }
 
         Write-Log ("=== result {0}: {1} (exit code {2}) ===" -f $it.Id, $outcome, $r.Code)
-        $res += [pscustomobject]@{ Item = $it; Outcome = $outcome; Code = $r.Code; InstLog = $instLog }
+        $hint = ''
+        if ($outcome -eq 'failed') { $hint = Get-FailHint $it.Id $r.Text }
+        $res += [pscustomobject]@{ Item = $it; Outcome = $outcome; Code = $r.Code; InstLog = $instLog; Hint = $hint }
 
         switch ($outcome) {
             'ok'      { Write-Host ("  OK          {0}" -f $it.Name) -ForegroundColor Green }
@@ -674,6 +904,7 @@ function Install-Selected($items) {
         Write-Host '  These need a manual look:' -ForegroundColor Yellow
         foreach ($f in $fail) {
             Write-Host ("   - {0}  ({1}, exit code {2})" -f $f.Item.Name, $f.Item.Id, $f.Code) -ForegroundColor Yellow
+            if ($f.Hint) { Write-Host ("       {0}" -f $f.Hint) -ForegroundColor Gray }
             if ($f.InstLog) { Write-Host ("       log: {0}" -f $f.InstLog) -ForegroundColor DarkGray }
         }
     }
