@@ -647,9 +647,9 @@ function Invoke-DedupRound($groups) {
         $before = @(Get-InstallDirs $keepItem)
 
         # One package per command, the package that needs the others first.
-        # Never use -x (--force-dependencies): dependencies removed that way
-        # can still run their own uninstall script, which removes the
-        # program itself (this is how a Discord install was lost).
+        # No -x (--force-dependencies): it can also remove dependencies
+        # outside this set, and it is not clear that --skip-powershell
+        # applies to them. Removing package by package is predictable.
         foreach ($t in $s) {
             $argList = @('uninstall', $t.Id, '-y', '--skip-powershell', '--skip-autouninstaller', '--skip-hooks')
             Write-Log ("=== choco record removal {0} ===" -f $t.Id)
@@ -713,7 +713,9 @@ function Show-Table($items) {
         Write-Host ("{0,-15} " -f $cur) -NoNewline -ForegroundColor DarkGray
         Write-Host ("{0,-15} " -f $new) -NoNewline -ForegroundColor Gray
         Write-Host ("{0,-8}" -f $it.Kind) -NoNewline -ForegroundColor (Get-KindColor $it.Kind)
-        if ($it.Note) {
+        if ($it.Warn) {
+            Write-Host ("{0}  ({1})" -f $it.Mgr, $it.Warn) -ForegroundColor Yellow
+        } elseif ($it.Note) {
             Write-Host ("{0}  ({1}, skipped)" -f $it.Mgr, $it.Note) -ForegroundColor Yellow
         } else {
             Write-Host $it.Mgr -ForegroundColor DarkGray
@@ -882,6 +884,35 @@ function Get-InstallDirs($it) {
         Sort-Object -Unique | Where-Object { Test-UsableDir $_ })
 }
 
+# Chocolatey runs a package's installer in this elevated session. For an
+# app installed per user (inside the user profile, like Discord) that can
+# break or remove the install: the discord package reported "No prior
+# Discord installs found" and ran DiscordSetup.exe as admin, after which
+# Discord was gone. winget refuses this case by itself, so only
+# Chocolatey items are checked. They stay in the list but unselected.
+function Set-UserScopeWarnings($items) {
+    $deps = Get-ChocoDepMap
+    $profileDir = ([string]$env:USERPROFILE).TrimEnd('\') + '\'
+    foreach ($it in $items) {
+        $it | Add-Member -NotePropertyName Warn -NotePropertyValue '' -Force
+        if ($it.Mgr -ne 'choco' -or $profileDir -eq '\') { continue }
+
+        $check = @($it)
+        foreach ($d in @($deps[$it.Id.ToLower()])) {
+            if ($d) { $check += [pscustomobject]@{ Mgr = 'choco'; Name = $d; Id = $d; Current = $it.Current } }
+        }
+        foreach ($c in $check) {
+            $inProfile = @(Get-InstallDirs $c | Where-Object { $_.StartsWith($profileDir, [StringComparison]::OrdinalIgnoreCase) })
+            if ($inProfile.Count -gt 0) {
+                $it.Warn = 'per-user app, not selected'
+                $it.Selected = $false
+                Write-Log ("per-user app via choco: {0} ({1})" -f $it.Id, ($inProfile -join '; '))
+                break
+            }
+        }
+    }
+}
+
 function Get-BusyApps($todo) {
     # Process.Path is looked up again on every read and turns $null when
     # the process exits meanwhile, so read it once into a plain string.
@@ -1017,6 +1048,13 @@ function Install-Selected($items) {
             if ($f.InstLog) { Write-Host ("       log: {0}" -f $f.InstLog) -ForegroundColor DarkGray }
         }
     }
+    $userSkip = @($items | Where-Object { $_.Warn -and -not $_.Selected })
+    if ($userSkip.Count -gt 0) {
+        Write-Host ''
+        Write-Host '  Not updated, per-user apps (Chocolatey would run their installer as admin):' -ForegroundColor Yellow
+        foreach ($u in $userSkip) { Write-Host ("   - {0}" -f $u.Name) -ForegroundColor Yellow }
+        Write-Host '  These usually update themselves. Select them by number to update anyway.' -ForegroundColor DarkGray
+    }
     if ($cut.Count -gt 0) {
         Write-Host ''
         Write-Host '  Skipped, winget cut off the Id (run "winget upgrade" by hand):' -ForegroundColor Yellow
@@ -1066,6 +1104,7 @@ $items += Get-ChocoUpgrades
 $split = Split-Duplicates $items
 $items = @($split.Items)
 $Dupes = @($split.Groups)
+Set-UserScopeWarnings $items
 
 $order = @{ 'MAJOR' = 0; 'minor' = 1; 'patch' = 2; 'Unknown' = 3 }
 $items = @($items | Sort-Object @{ Expression = { $order[[string]$_.Kind] } }, Name)
@@ -1107,8 +1146,8 @@ while ($run) {
     }
     elseif ($in -match '^[Aa]$') { foreach ($i in $items) { $i.Selected = $true } }
     elseif ($in -match '^[Nn]$') { foreach ($i in $items) { $i.Selected = $false } }
-    elseif ($in -match '^[Ss]$') { foreach ($i in $items) { $i.Selected = ($i.Kind -eq 'minor' -or $i.Kind -eq 'patch') } }
-    elseif ($in -match '^[Pp]$') { foreach ($i in $items) { $i.Selected = ($i.Kind -eq 'patch') } }
+    elseif ($in -match '^[Ss]$') { foreach ($i in $items) { $i.Selected = (-not $i.Warn) -and ($i.Kind -eq 'minor' -or $i.Kind -eq 'patch') } }
+    elseif ($in -match '^[Pp]$') { foreach ($i in $items) { $i.Selected = (-not $i.Warn) -and ($i.Kind -eq 'patch') } }
     else {
         foreach ($tok in ($in -split '[,\s]+')) {
             if ($tok) { Switch-Selection $items $tok }
