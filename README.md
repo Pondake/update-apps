@@ -69,6 +69,8 @@ off.
   are kept.
 - **Single file.** One `.bat`, nothing to install. It asks for administrator
   rights by itself.
+- **Updates itself.** At start it checks the latest GitHub release and offers
+  to replace itself with the new version.
 
 ## Quick start
 
@@ -158,6 +160,20 @@ skipped and the summary tells you to update it by hand.
 </details>
 
 <details>
+<summary><b>Self-update</b></summary>
+
+Each release has its version written into the `.bat` (`$AppVersion`). At
+start the script asks the GitHub API for the latest release. If that is newer,
+it asks `Update now? [Y/n]`, downloads the new `Update-Apps.bat` next to the
+old one, and checks it: it must look like the script and match the SHA-256 in
+the release notes. Then the launcher swaps the file in and starts it again.
+
+A copy from a git checkout has version `dev` and skips the check. Without
+internet the check is skipped too.
+
+</details>
+
+<details>
 <summary><b>One file, two languages</b></summary>
 
 `Update-Apps.bat` is a batch/PowerShell polyglot. Lines that start with `;`
@@ -174,6 +190,11 @@ Open `Update-Apps.bat` in a text editor and change the settings near the top.
 | --- | --- | --- |
 | `$Exclude` | `@()` | Packages to never touch. Substring match on name or id. |
 | `$KeepLogs` | `10` | How many logs to keep in `%TEMP%`, this run included. |
+| `$UpdateCheck` | `$true` | Check GitHub for a newer version at start. |
+| `$UpdateRepo` | `Pondake/update-apps` | Repository to update from, for forks. |
+
+A self-update replaces the whole file, so your own settings are reset. Note
+them down, or set `$UpdateCheck = $false` if you keep a changed copy.
 
 ```powershell
 $Exclude = @('Firefox', 'Oracle.JavaRuntimeEnvironment')

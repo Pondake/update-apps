@@ -10,6 +10,11 @@ behaviour.
   PowerShell. Never start a PowerShell line with `;`: `findstr /v "^;"` drops it.
 - Keep the `.bat` ASCII-only. PowerShell 5.1 reads the extracted temp script
   as ANSI, so write other characters as `[char]0x2026` or regex `…`.
+- Keep the line `$AppVersion = 'dev'` exactly as is: the release workflow
+  replaces it with the tag and fails if it is missing.
+- The launcher swaps in `<file>.new` on exit code 42 inside one `( ... )`
+  block. cmd.exe reads a running .bat from disk, so never move that swap
+  out of a single parsed block.
 - Keep CRLF line endings for the `.bat` (enforced in `.gitattributes`).
 
 ## Rules
